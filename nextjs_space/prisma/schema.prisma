@@ -1,0 +1,590 @@
+generator client {
+    provider = "prisma-client-js"
+    binaryTargets = ["native", "linux-musl-arm64-openssl-3.0.x"]
+    output = "/home/ubuntu/clinical_records_app/nextjs_space/node_modules/.prisma/client"
+}
+
+datasource db {
+    provider = "postgresql"
+    url      = env("DATABASE_URL")
+}
+
+// ===========================================
+// MULTI-TENANT & ORGANIZATION (Future-ready)
+// ===========================================
+
+model Organization {
+  id            String    @id @default(cuid())
+  name          String
+  slug          String    @unique
+  address       String?
+  phone         String?
+  email         String?
+  website       String?
+  logo          String?
+  settings      Json      @default("{}")
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  
+  users         User[]
+  patients      Patient[]
+  auditLogs     AuditLog[]
+  consentTemplates ConsentTemplate[]
+}
+
+// ===========================================
+// ROLES & PERMISSIONS
+// ===========================================
+
+enum UserRole {
+  SUPER_ADMIN   // System-wide admin (future multi-tenant)
+  ADMIN         // Organization admin
+  DOCTOR        // Full access to patients
+  ASSISTANT     // Limited access (view, create notes)
+}
+
+model Permission {
+  id          String    @id @default(cuid())
+  name        String    @unique  // e.g., "patient:read", "patient:write"
+  description String?
+  module      String    // e.g., "patient", "consent", "audit"
+  action      String    // e.g., "create", "read", "update", "delete"
+  createdAt   DateTime  @default(now())
+  
+  rolePermissions RolePermission[]
+}
+
+model RolePermission {
+  id            String    @id @default(cuid())
+  role          UserRole
+  permissionId  String
+  permission    Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  createdAt     DateTime  @default(now())
+  
+  @@unique([role, permissionId])
+  @@index([role])
+}
+
+// ===========================================
+// USER (Updated with roles & org)
+// ===========================================
+
+model User {
+  id              String        @id @default(cuid())
+  email           String        @unique
+  password        String
+  name            String?
+  role            UserRole      @default(ASSISTANT)
+  organizationId  String?
+  organization    Organization? @relation(fields: [organizationId], references: [id])
+  isActive        Boolean       @default(true)
+  mustChangePassword Boolean    @default(false)
+  lastLogin       DateTime?
+  failedAttempts  Int           @default(0)
+  lockedUntil     DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  createdBy       String?       // Who created this user
+  
+  auditLogs       AuditLog[]
+  consentRecords  ConsentRecord[] @relation("ConsentWitness")
+}
+
+// ===========================================
+// AUDIT LOG (HIPAA Compliant)
+// ===========================================
+
+enum AuditAction {
+  CREATE
+  READ
+  UPDATE
+  DELETE
+  LOGIN
+  LOGOUT
+  LOGIN_FAILED
+  EXPORT
+  PRINT
+  DOWNLOAD
+}
+
+model AuditLog {
+  id              String      @id @default(cuid())
+  timestamp       DateTime    @default(now())
+  userId          String?
+  user            User?       @relation(fields: [userId], references: [id])
+  organizationId  String?
+  organization    Organization? @relation(fields: [organizationId], references: [id])
+  patientId       String?
+  patient         Patient?    @relation(fields: [patientId], references: [id])
+  action          AuditAction
+  module          String      // e.g., "patient", "consent", "clinical_history"
+  resourceId      String?     // ID of the affected resource
+  resourceType    String?     // Type of resource
+  description     String?     @db.Text
+  previousValue   Json?       // For updates, store previous state
+  newValue        Json?       // For updates, store new state
+  ipAddress       String?
+  userAgent       String?     @db.Text
+  sessionId       String?
+  success         Boolean     @default(true)
+  errorMessage    String?     @db.Text
+  metadata        Json?       // Additional context
+  
+  @@index([timestamp])
+  @@index([userId])
+  @@index([patientId])
+  @@index([action])
+  @@index([module])
+  @@index([organizationId])
+}
+
+// ===========================================
+// PATIENT (Updated with org & encryption markers)
+// ===========================================
+
+model Patient {
+  id              String    @id @default(cuid())
+  organizationId  String?
+  organization    Organization? @relation(fields: [organizationId], references: [id])
+  
+  // PHI Fields - These should be encrypted at application level
+  // Marked with _enc suffix for clarity
+  firstName       String    // Encrypted
+  lastName        String    // Encrypted
+  dateOfBirth     DateTime? // Encrypted
+  gender          String?
+  email           String?   // Encrypted
+  phone           String?   // Encrypted
+  address         String?   // Encrypted
+  city            String?
+  state           String?
+  zipCode         String?
+  ssn             String?   // Social Security Number - Encrypted (optional)
+  emergencyName   String?
+  emergencyPhone  String?   // Encrypted
+  emergencyRelation String?
+  
+  // Encryption metadata
+  encryptionKeyId String?   // Reference to which key version encrypted this data
+  
+  status          String    @default("active")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  lastVisit       DateTime?
+  
+  consent         ConsentRecord?
+  clinicalHistory ClinicalHistory?
+  questionnaire   QuestionnaireResponse?
+  progressNotes   ProgressNote[]
+  documents       Document[]
+  recommendations Recommendation?
+  auditLogs       AuditLog[]
+  recommendationHistory RecommendationHistory[]
+  rubiselAssessments RubiselAssessment[]
+  terrainAssessments CellularTerrainAssessment[] @relation("OldTerrainAssessments")
+}
+
+// ===========================================
+// CONSENT (Legally Defensible)
+// ===========================================
+
+model ConsentTemplate {
+  id              String    @id @default(cuid())
+  organizationId  String?
+  organization    Organization? @relation(fields: [organizationId], references: [id])
+  version         String    // e.g., "1.0", "1.1"
+  titleEn         String
+  titleEs         String
+  contentEn       String    @db.Text
+  contentEs       String    @db.Text
+  isActive        Boolean   @default(true)
+  effectiveDate   DateTime  @default(now())
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  
+  consentRecords  ConsentRecord[]
+  
+  @@unique([organizationId, version])
+}
+
+model ConsentRecord {
+  id                  String    @id @default(cuid())
+  patientId           String    @unique
+  patient             Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  
+  // Template reference for legal defensibility
+  consentTemplateId   String?
+  consentTemplate     ConsentTemplate? @relation(fields: [consentTemplateId], references: [id])
+  consentVersion      String?   // Snapshot of version at signing time
+  
+  // Signer information
+  patientName         String
+  signerRelationship  String?   // If signed by guardian/representative
+  
+  // Signing details
+  signed              Boolean   @default(false)
+  signedAt            DateTime?
+  
+  // Legal defensibility fields
+  signatureData       String?   @db.Text  // Base64 signature image or typed name
+  signatureHash       String?   // SHA-256 hash of signature + content + timestamp
+  documentHash        String?   // SHA-256 hash of the full consent document at signing
+  
+  // Context capture
+  ipAddress           String?
+  userAgent           String?   @db.Text
+  
+  // PDF storage
+  pdfCloudStoragePath String?   // S3 path to generated PDF
+  pdfGeneratedAt      DateTime?
+  
+  // Witness (optional - for important consents)
+  witnessId           String?
+  witness             User?     @relation("ConsentWitness", fields: [witnessId], references: [id])
+  witnessName         String?
+  witnessedAt         DateTime?
+  
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+}
+
+// ===========================================
+// CLINICAL DATA (Unchanged structure, encryption at app level)
+// ===========================================
+
+model ClinicalHistory {
+  id                  String    @id @default(cuid())
+  patientId           String    @unique
+  patient             Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  familyHistory       String?   @db.Text  // Encrypted
+  personalHistory     String?   @db.Text  // Encrypted
+  currentIllness      String?   @db.Text  // Encrypted
+  chiefComplaint      String?   @db.Text  // Encrypted
+  vitalSigns          String?   @db.Text
+  physicalInspection  String?   @db.Text  // Encrypted
+  encryptionKeyId     String?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+}
+
+model QuestionnaireResponse {
+  id              String    @id @default(cuid())
+  patientId       String    @unique
+  patient         Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  responses       Json      @default("{}")  // Encrypted JSON
+  completed       Boolean   @default(false)
+  encryptionKeyId String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+model ProgressNote {
+  id              String    @id @default(cuid())
+  patientId       String
+  patient         Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  date            DateTime  @default(now())
+  title           String
+  content         String    @db.Text  // Encrypted
+  authorId        String?   // Who wrote this note
+  encryptionKeyId String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([patientId])
+}
+
+model Document {
+  id               String    @id @default(cuid())
+  patientId        String
+  patient          Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  fileName         String
+  fileType         String
+  fileSize         Int
+  cloudStoragePath String
+  isPublic         Boolean   @default(false)
+  description      String?
+  uploadedBy       String?   // User who uploaded
+  encryptionKeyId  String?   // If file is encrypted
+  checksum         String?   // File integrity hash
+  uploadedAt       DateTime  @default(now())
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([patientId])
+}
+
+// ===========================================
+// RECOMMENDATIONS (With versioning)
+// ===========================================
+
+model Recommendation {
+  id                    String    @id @default(cuid())
+  patientId             String    @unique
+  patient               Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  nutrition             String?   @db.Text
+  herbs                 String?   @db.Text
+  homeopathy            String?   @db.Text
+  supplements           String?   @db.Text
+  alternativeTherapies  String?   @db.Text
+  additionalRecs        String?   @db.Text
+  version               Int       @default(1)
+  lastModifiedBy        String?
+  encryptionKeyId       String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model RecommendationHistory {
+  id                    String    @id @default(cuid())
+  patientId             String
+  patient               Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  version               Int
+  nutrition             String?   @db.Text
+  herbs                 String?   @db.Text
+  homeopathy            String?   @db.Text
+  supplements           String?   @db.Text
+  alternativeTherapies  String?   @db.Text
+  additionalRecs        String?   @db.Text
+  modifiedBy            String?
+  modifiedAt            DateTime  @default(now())
+  changeReason          String?
+  
+  @@index([patientId])
+  @@index([version])
+}
+
+// ===========================================
+// ENCRYPTION KEY MANAGEMENT
+// ===========================================
+
+model EncryptionKey {
+  id            String    @id @default(cuid())
+  keyId         String    @unique  // External reference (e.g., AWS KMS key ID)
+  version       Int       @default(1)
+  algorithm     String    @default("AES-256-GCM")
+  status        String    @default("active")  // active, rotating, retired
+  createdAt     DateTime  @default(now())
+  rotatedAt     DateTime?
+  retiredAt     DateTime?
+  
+  @@index([status])
+}
+
+// ===========================================
+// MODELO RUBISEL - EVALUACIÓN DEL TERRENO
+// Dr. Rubisel Ramírez Clinical Model
+// Semi-automatic, Explanatory, Auditable
+// ===========================================
+
+enum VitalityLevel {
+  ALTA          // High vitality - can handle intensive protocols
+  MEDIA         // Medium vitality - moderate protocols
+  BAJA          // Low vitality - gentle protocols
+  COMPROMETIDA  // Compromised - very gentle, supportive protocols only
+}
+
+enum TherapeuticPhase {
+  PHASE_1_DETOX       // Desintoxicación dirigida
+  PHASE_2_RESTORE     // Restauración nutricional y activación
+  PHASE_3_OPTIMIZE    // Optimización y mantenimiento
+}
+
+enum GlobalStatus {
+  ESTABLE             // Stable
+  COMPROMISO_LEVE     // Mild compromise
+  MODERADO            // Moderate
+  ALTO_COMPROMISO     // High compromise
+  RIESGO_BIOLOGICO    // Biological risk
+}
+
+model RubiselAssessment {
+  id              String    @id @default(cuid())
+  patientId       String
+  patient         Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  
+  // Assessment metadata
+  assessmentDate  DateTime  @default(now())
+  version         Int       @default(1)
+  isBaseline      Boolean   @default(false)
+  
+  // =============================================
+  // EJE A: INTOXICACIÓN FÍSICA
+  // =============================================
+  // Subcomponent 1: Exposición Tóxica (0-5)
+  toxicExposureSuggested      Float?
+  toxicExposureConfirmed      Float     @default(0)
+  toxicExposureExplanation    String?   @db.Text
+  toxicExposureModified       Boolean   @default(false)
+  
+  // Subcomponent 2: Manifestación Sintomática (0-5)
+  symptomManifestSuggested    Float?
+  symptomManifestConfirmed    Float     @default(0)
+  symptomManifestExplanation  String?   @db.Text
+  symptomManifestModified     Boolean   @default(false)
+  
+  // Axis A Total
+  intoxicationSuggested       Float?
+  intoxicationConfirmed       Float     @default(0)
+  intoxicationExplanation     String?   @db.Text
+  
+  // =============================================
+  // EJE B: DESNUTRICIÓN CELULAR
+  // =============================================
+  // Subcomponent 1: Conducta Alimentaria (0-5)
+  eatingBehaviorSuggested     Float?
+  eatingBehaviorConfirmed     Float     @default(0)
+  eatingBehaviorExplanation   String?   @db.Text
+  eatingBehaviorModified      Boolean   @default(false)
+  
+  // Subcomponent 2: Síntomas Digestivos (0-5)
+  digestiveSymptomsSuggested  Float?
+  digestiveSymptomsConfirmed  Float     @default(0)
+  digestiveSymptomsExplanation String?  @db.Text
+  digestiveSymptomsModified   Boolean   @default(false)
+  
+  // Subcomponent 3: Evidencia Sistémica (0-5)
+  systemicEvidenceSuggested   Float?
+  systemicEvidenceConfirmed   Float     @default(0)
+  systemicEvidenceExplanation String?   @db.Text
+  systemicEvidenceModified    Boolean   @default(false)
+  
+  // Axis B Total
+  malnutritionSuggested       Float?
+  malnutritionConfirmed       Float     @default(0)
+  malnutritionExplanation     String?   @db.Text
+  
+  // =============================================
+  // EJE C: INACTIVACIÓN CELULAR
+  // =============================================
+  // Subcomponent 1: Energía Funcional (0-5)
+  functionalEnergySuggested   Float?
+  functionalEnergyConfirmed   Float     @default(0)
+  functionalEnergyExplanation String?   @db.Text
+  functionalEnergyModified    Boolean   @default(false)
+  
+  // Subcomponent 2: Activación Metabólica (0-5)
+  metabolicActivationSuggested Float?
+  metabolicActivationConfirmed Float    @default(0)
+  metabolicActivationExplanation String? @db.Text
+  metabolicActivationModified Boolean   @default(false)
+  
+  // Subcomponent 3: Capacidad Inmunológica (0-5)
+  immuneCapacitySuggested     Float?
+  immuneCapacityConfirmed     Float     @default(0)
+  immuneCapacityExplanation   String?   @db.Text
+  immuneCapacityModified      Boolean   @default(false)
+  
+  // Axis C Total
+  inactivationSuggested       Float?
+  inactivationConfirmed       Float     @default(0)
+  inactivationExplanation     String?   @db.Text
+  
+  // =============================================
+  // EJE D: ESTRÉS (INTOXICACIÓN MENTAL)
+  // =============================================
+  // Subcomponent 1: Estrés Emocional (0-5)
+  emotionalStressSuggested    Float?
+  emotionalStressConfirmed    Float     @default(0)
+  emotionalStressExplanation  String?   @db.Text
+  emotionalStressModified     Boolean   @default(false)
+  
+  // Subcomponent 2: Estrés Contextual (0-5)
+  contextualStressSuggested   Float?
+  contextualStressConfirmed   Float     @default(0)
+  contextualStressExplanation String?   @db.Text
+  contextualStressModified    Boolean   @default(false)
+  
+  // Subcomponent 3: Estrés Fisiológico (0-5)
+  physiologicalStressSuggested Float?
+  physiologicalStressConfirmed Float    @default(0)
+  physiologicalStressExplanation String? @db.Text
+  physiologicalStressModified Boolean   @default(false)
+  
+  // Axis D Total
+  stressSuggested             Float?
+  stressConfirmed             Float     @default(0)
+  stressExplanation           String?   @db.Text
+  
+  // =============================================
+  // VITALIDAD
+  // =============================================
+  vitalitySuggested           VitalityLevel?
+  vitalityConfirmed           VitalityLevel   @default(MEDIA)
+  vitalityExplanation         String?   @db.Text
+  vitalityModified            Boolean   @default(false)
+  
+  // =============================================
+  // CLASIFICACIÓN GLOBAL
+  // =============================================
+  globalScore                 Float?    // Weighted average
+  dominantAxis                String?   // "intoxication", "malnutrition", "inactivation", "stress"
+  stressIsCritical            Boolean   @default(false)  // If stress >= 4
+  globalStatus                GlobalStatus  @default(ESTABLE)
+  globalExplanation           String?   @db.Text
+  
+  // =============================================
+  // FASE TERAPÉUTICA Y RECOMENDACIONES
+  // =============================================
+  currentPhase                TherapeuticPhase  @default(PHASE_1_DETOX)
+  treatmentIntensity          String?   // "muy_suave", "suave", "moderado", "intensivo"
+  
+  phase1Recommendations       String?   @db.Text  // Desintoxicación
+  phase2Recommendations       String?   @db.Text  // Restauración
+  phase3Recommendations       String?   @db.Text  // Optimización
+  
+  // =============================================
+  // RESUMEN ESTRATÉGICO DEL CASO
+  // =============================================
+  strategicSummary            String?   @db.Text  // Full strategic summary (JSON)
+  patientSummary              String?   @db.Text  // Simplified patient-friendly summary
+  summaryGeneratedAt          DateTime?
+  
+  // Clinical notes
+  clinicalNotes               String?   @db.Text
+  
+  // =============================================
+  // AUDITORÍA
+  // =============================================
+  assessedBy                  String?   // User ID who performed assessment
+  confirmedBy                 String?   // User ID who confirmed final values
+  confirmedAt                 DateTime?
+  
+  // Raw analysis data (JSON with all factors considered)
+  analysisData                Json?
+  
+  encryptionKeyId             String?
+  createdAt                   DateTime  @default(now())
+  updatedAt                   DateTime  @updatedAt
+  
+  @@index([patientId])
+  @@index([assessmentDate])
+  @@index([version])
+}
+
+// Keep the old model for backwards compatibility (deprecated)
+model CellularTerrainAssessment {
+  id              String    @id @default(cuid())
+  patientId       String
+  patient         Patient   @relation("OldTerrainAssessments", fields: [patientId], references: [id], onDelete: Cascade)
+  assessmentDate  DateTime  @default(now())
+  intoxicationLevel     Int
+  malnutritionLevel     Int
+  inactivationLevel     Int
+  stressLevel           Int
+  vitalityLevel         VitalityLevel
+  currentPhase          TherapeuticPhase   @default(PHASE_1_DETOX)
+  clinicalNotes         String?   @db.Text
+  phase1Recommendations String?   @db.Text
+  phase2Recommendations String?   @db.Text
+  phase3Recommendations String?   @db.Text
+  treatmentIntensity    String?
+  assessedBy            String?
+  isBaseline            Boolean   @default(false)
+  encryptionKeyId       String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+  
+  @@index([patientId])
+  @@index([assessmentDate])
+}
